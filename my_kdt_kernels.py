@@ -272,12 +272,102 @@ def mat_mul_dequant(task_args: Dict[str,int], io_tensors: Dict[str,kdt.Tile]):
                 scaleb01 = kdt.broadcast_to(b0s_tile[1:2,:],0,64)
                 kdt.mul(baseb01,scaleb01,baseb01) 
     kdt.store(c_tile,io_tensors['C'][start_row:start_row+BM , start_col:start_col + BN])    
+
+def attention_calculate_num_jobs(task_args: dict[str, int]) -> int:
+    return task_args['S_qo'] // 128
+
+@kdt.kernel(num_jobs_calculator = attention_calculate_num_jobs)
+def online_softmax(task_args: Dict[str,int], io_tensors: Dict[str,kdt.Tile]):
+    BQ = 128
+    BKV = 128
+    
+    S_qo = task_args['S_qo']
+    S_kv = task_args['S_kv']
+    D = task_args['D']
+    
+    job_id = kdt.get_job_id()
+    start_q = job_id * BQ
+    
+    
+    q_tile = kdt.alloc_spm((128,128), dtype = 'float32')
+    k_tile = kdt.alloc_spm((128,128), dtype = 'float32')
+    v_tile = kdt.alloc_spm((128,128), dtype = 'float32')
+    s_div_p_tile = kdt.alloc_spm((128,128), dtype='float32')
+    z_tile = kdt.alloc_spm((128,128), dtype = 'float32')
+    
+    m_tile = kdt.alloc_spm((128,), dtype = 'float32')
+    m_new_tile = kdt.alloc_spm((128,), dtype = 'float32')
+    alpha_tile = kdt.alloc_spm((128,), dtype = 'float32')
+    l_tile = kdt.alloc_spm((128,), dtype = 'float32')
+    l_tmp_tile = kdt.alloc_spm((128,), dtype= 'float32')
+    
+    kdt.load(io_tensors['Q'][start_q:start_q+BQ ,0 : D],q_tile)
+    kdt.load(io_tensors['K'][0:BKV, 0:D], k_tile)
+    kdt.load(io_tensors['V'][0:BKV, 0:D], v_tile)
+    
+    kt_tile = kdt.transpose(k_tile, 0, 1)
+    kdt.matmul(q_tile, kt_tile, s_div_p_tile)
+    
+    kdt.reduce(s_div_p_tile,1,'max',m_tile)
+    
+    m_col = kdt.unsqueeze(m_tile,1)
+    
+    m_bc = kdt.broadcast_to(m_col, 1,BKV)
+    
+    kdt.sub(s_div_p_tile,m_bc, s_div_p_tile)
+    
+    kdt.exp(s_div_p_tile,s_div_p_tile,2.7182818284590451)
+    
+    kdt.reduce(s_div_p_tile,1,'sum',l_tile)
+    
+    kdt.matmul(s_div_p_tile,v_tile,z_tile)
+
+    
+    for i in range(1, S_kv // BKV):
+        start_kv = i * BKV
         
+        kdt.load(io_tensors['K'][start_kv:start_kv + BKV, 0:D], k_tile)
+        
+        kdt.load(io_tensors['V'][start_kv:start_kv+ BKV, 0:D], v_tile)
+        
+        kdt.matmul(q_tile,kt_tile,s_div_p_tile)
+        
+        kdt.reduce(s_div_p_tile,1,'max',m_new_tile)
+        kdt.max(m_tile,m_new_tile,m_new_tile)
+        
+        
+        kdt.sub(m_tile,m_new_tile,alpha_tile)
+        kdt.exp(alpha_tile,alpha_tile, 2.7182818284590451)
+        
+        new_m_col = kdt.unsqueeze(m_new_tile,1)
+        new_m_bc = kdt.broadcast_to(new_m_col,1,BKV)
+        kdt.sub(s_div_p_tile,new_m_bc,s_div_p_tile)
+        kdt.exp(s_div_p_tile,s_div_p_tile,2.7182818284590451)
+        
+        kdt.reduce(s_div_p_tile,1,'sum',l_tmp_tile)
+        kdt.mul(alpha_tile,l_tile,l_tile)
+        kdt.add(l_tile,l_tmp_tile,l_tile)
+        
+        alpha_col = kdt.unsqueeze(alpha_tile, 1)
+        alpha_bc = kdt.broadcast_to(alpha_col,1,D)
+        
+        kdt.mul(z_tile,alpha_bc,z_tile)
+        kdt.matmul(s_div_p_tile,v_tile,z_tile,True)
+        
+        kdt.copy(m_new_tile,m_tile)
+    l_col = kdt.unsqueeze(l_tile,1)
+    l_bc = kdt.broadcast_to(l_col,1,D)
+    
+    kdt.div (z_tile, l_bc, z_tile)
+    
+    kdt.store(z_tile,io_tensors['O'][start_q:start_q+BQ,0:D])
    
-def get_kernel(task_id: int):
+def get_kernel(task_id: int) -> kdt.KernelFunction:
     if task_id == 1:
         return vector_add_kernel
     elif task_id == 2:
         return matmul_kernel
     elif task_id == 3:
         return mat_mul_dequant
+    elif task_id == 4:
+        return online_softmax
